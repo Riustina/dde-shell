@@ -115,6 +115,9 @@ public:
     void setScreenConfiguration(ScreenConfiguration screenConfiguration);
     ScreenConfiguration screenConfiguration() const;
 
+    /// Selects a connected screen by its QScreen::name(), including for a mapped X11 desktop.
+    Q_INVOKABLE void setScreen(const QString &name);
+
     void setPreferredWidth(int width);
     void resetPreferredWidth();
     int preferredWidth() const;
@@ -171,6 +174,7 @@ Q_SIGNALS:
     void resizingChanged();
     // Final size in QWindow coordinates, delivered before resizing becomes false.
     void resizeFinished(const QSize &size);
+    void screenRequested(QScreen *screen);
 
 private:
     friend class QWaylandLayerShellSurface;

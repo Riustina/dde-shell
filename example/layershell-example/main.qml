@@ -69,7 +69,7 @@ Window {
             textRole: "name"
             anchors.left: parent.left
             onActivated: {
-                root.screen = model[screenComboBox.currentIndex]
+                root.DLayerShellWindow.setScreen(model[currentIndex].name)
             }
             model: Application.screens
         }

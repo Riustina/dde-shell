@@ -5,6 +5,7 @@
 #include "dlayershellwindow.h"
 #include "qwaylandlayershellintegration_p.h"
 
+#include <QGuiApplication>
 #include <QMargins>
 #include <QPlatformSurfaceEvent>
 #include <QScreen>
@@ -156,6 +157,17 @@ void DLayerShellWindow::setScreenConfiguration(DLayerShellWindow::ScreenConfigur
 {
     if (screenConfiguration != d->screenConfiguration) {
         d->screenConfiguration = screenConfiguration;
+    }
+}
+
+void DLayerShellWindow::setScreen(const QString &name)
+{
+    for (auto *screen : QGuiApplication::screens()) {
+        if (screen->name() == name) {
+            d->parentWindow->setScreen(screen);
+            Q_EMIT screenRequested(screen);
+            return;
+        }
     }
 }
 

@@ -44,7 +44,13 @@ QWaylandLayerShellSurface::QWaylandLayerShellSurface(QtWayland::zwlr_layer_shell
     connect(m_dlayerShellWindow, &DLayerShellWindow::layerChanged, this, &QWaylandLayerShellSurface::applyLayer);
 
     set_anchor(m_dlayerShellWindow->anchors());
-    connect(m_dlayerShellWindow, &DLayerShellWindow::anchorsChanged, this, &QWaylandLayerShellSurface::trySetAnchorsAndSize);
+    connect(m_dlayerShellWindow, &DLayerShellWindow::anchorsChanged, this, [this] {
+        // An axis leaving stretch mode needs an explicit size even if Qt has not resized.
+        const QSize currentSize = this->window()->surfaceSize().expandedTo(QSize(1, 1));
+        calcAndSetRequestSize(QSize(m_requestSize.width() > 0 ? m_requestSize.width() : currentSize.width(),
+                                    m_requestSize.height() > 0 ? m_requestSize.height() : currentSize.height()));
+        trySetAnchorsAndSize();
+    });
 
     applyExclusiveZone();
     connect(m_dlayerShellWindow, &DLayerShellWindow::exclusionZoneChanged, this, &QWaylandLayerShellSurface::applyExclusiveZone);

@@ -9,8 +9,10 @@
 #include <QGuiApplication>
 #include <QLoggingCategory>
 #include <QMargins>
+#include <QPlatformSurfaceEvent>
 #include <QScreen>
 
+#include <private/qhighdpiscaling_p.h>
 #include <qpa/qplatformwindow.h>
 #include <qpa/qplatformwindow_p.h>
 
@@ -19,9 +21,56 @@
 #include <xcb/xcb_icccm.h>
 #include <xcb/shape.h>
 
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+
 DS_BEGIN_NAMESPACE
 
 Q_LOGGING_CATEGORY(layershell, "org.deepin.dde.shell.layershell")
+
+namespace {
+
+enum LayerShellAtom {
+    Supported, Capability, Anchors, Margins, Output, Utf8, Top, Bottom, Left, Right,
+};
+
+xcb_connection_t *x11Connection()
+{
+    return qGuiApp->nativeInterface<QNativeInterface::QX11Application>()->connection();
+}
+
+const auto &layerShellAtoms()
+{
+    static const auto atoms = [] {
+        constexpr std::array names{
+            "_NET_SUPPORTED", "_DEEPIN_WM_LAYER_SHELL", "_DEEPIN_WM_LAYER_SHELL_ANCHORS",
+            "_DEEPIN_WM_LAYER_SHELL_MARGINS", "_DEEPIN_WM_LAYER_SHELL_OUTPUT", "UTF8_STRING",
+            "_DEEPIN_WM_ANCHORS_TOP", "_DEEPIN_WM_ANCHORS_BOTTOM", "_DEEPIN_WM_ANCHORS_LEFT",
+            "_DEEPIN_WM_ANCHORS_RIGHT",
+        };
+        auto *connection = x11Connection();
+        std::array<xcb_intern_atom_cookie_t, names.size()> cookies;
+        for (size_t i = 0; i < names.size(); ++i) {
+            cookies[i] = xcb_intern_atom(connection, false, std::strlen(names[i]), names[i]);
+        }
+        std::array<xcb_atom_t, names.size()> result{};
+        for (size_t i = 0; i < names.size(); ++i) {
+            const std::unique_ptr<xcb_intern_atom_reply_t, decltype(&std::free)> reply(
+                xcb_intern_atom_reply(connection, cookies[i], nullptr), &std::free);
+            if (reply) {
+                result[i] = reply->atom;
+            }
+        }
+        return result;
+    }();
+    return atoms;
+}
+
+} // namespace
 
 static void setSkipSwitcher(QWindow *window)
 {
@@ -77,13 +126,21 @@ LayerShellEmulation::LayerShellEmulation(QWindow* window, QObject *parent)
     , m_window(window)
     , m_dlayerShellWindow(DLayerShellWindow::get(m_window))
 {
+    m_window->installEventFilter(this);
+    qGuiApp->installNativeEventFilter(this);
+    watchWindowManager();
+
     onLayerChanged();
     connect(m_dlayerShellWindow, &DLayerShellWindow::layerChanged, this, &LayerShellEmulation::onLayerChanged);
-
-    onPositionChanged();
-    connect(m_dlayerShellWindow, &DLayerShellWindow::anchorsChanged, this, &LayerShellEmulation::onPositionChanged);
-    connect(m_dlayerShellWindow, &DLayerShellWindow::marginsChanged, this, &LayerShellEmulation::onPositionChanged);
-    connect(m_dlayerShellWindow, &DLayerShellWindow::geometryHintsChanged, this, &LayerShellEmulation::onPositionChanged);
+    connect(m_dlayerShellWindow, &DLayerShellWindow::anchorsChanged, this, &LayerShellEmulation::updateLayout);
+    connect(m_dlayerShellWindow, &DLayerShellWindow::marginsChanged, this, &LayerShellEmulation::updateLayout);
+    connect(m_dlayerShellWindow, &DLayerShellWindow::geometryHintsChanged, this, [this] {
+        if (m_layoutWindow) {
+            updatePreferredSize();
+        } else {
+            applyLocalGeometry();
+        }
+    });
 
     onExclusionZoneChanged();
     m_exclusionZoneChangedTimer.setSingleShot(true);
@@ -92,31 +149,51 @@ LayerShellEmulation::LayerShellEmulation(QWindow* window, QObject *parent)
     connect(m_dlayerShellWindow, &DLayerShellWindow::anchorsChanged, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
     connect(m_dlayerShellWindow, &DLayerShellWindow::exclusionZoneChanged, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
 
+    const auto updateLocalGeometry = [this] { applyLocalGeometry(); };
     // qml height or width may update later, need to update anchor postion and exclusion zone
     connect(m_window, &QWindow::widthChanged, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
-    connect(m_window, &QWindow::widthChanged, this, &LayerShellEmulation::onPositionChanged);
+    connect(m_window, &QWindow::widthChanged, this, updateLocalGeometry);
     connect(m_window, &QWindow::heightChanged, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
-    connect(m_window, &QWindow::heightChanged, this, &LayerShellEmulation::onPositionChanged);
-    connect(m_window, &QWindow::xChanged, this, &LayerShellEmulation::onPositionChanged);
-    connect(m_window, &QWindow::yChanged, this, &LayerShellEmulation::onPositionChanged);
+    connect(m_window, &QWindow::heightChanged, this, updateLocalGeometry);
+    connect(m_window, &QWindow::xChanged, this, updateLocalGeometry);
+    connect(m_window, &QWindow::yChanged, this, updateLocalGeometry);
 
-    for (auto screen : qApp->screens()) {
-        connect(screen, &QScreen::geometryChanged, this, &LayerShellEmulation::onPositionChanged);
+    const auto watchScreenGeometry = [this, updateLocalGeometry](const QScreen *screen) {
+        connect(screen, &QScreen::geometryChanged, this, updateLocalGeometry);
         connect(screen, &QScreen::geometryChanged, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
+    };
+    for (auto *screen : qApp->screens()) {
+        watchScreenGeometry(screen);
     }
-    connect(qApp, &QGuiApplication::screenAdded, this, [this] (const QScreen *newScreen) {
-        connect(newScreen, &QScreen::geometryChanged, this, &LayerShellEmulation::onPositionChanged);
-        connect(newScreen, &QScreen::geometryChanged, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
+    connect(qApp, &QGuiApplication::screenAdded, this, [this, watchScreenGeometry](QScreen *screen) {
+        watchScreenGeometry(screen);
         m_exclusionZoneChangedTimer.start();
     });
     connect(qApp, &QGuiApplication::primaryScreenChanged, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
-    connect(m_window, &QWindow::screenChanged, this, [this](QScreen *nowScreen){
-        Q_UNUSED(nowScreen)
-        onPositionChanged();
+    const auto useScreen = [this](QScreen *screen) {
+        m_layoutScreen = screen;
+        updateLayout();
         m_exclusionZoneChangedTimer.start();
+    };
+    connect(m_dlayerShellWindow, &DLayerShellWindow::screenRequested, this, useScreen);
+    connect(m_window, &QWindow::screenChanged, this, [this, useScreen](QScreen *screen) {
+        // QPA also reports the screen at the window's coordinates after ConfigureNotify.
+        // A mapped layer keeps its output until the client chooses another or it is removed.
+        if (!m_layoutScreen || !qGuiApp->screens().contains(m_layoutScreen) || !m_window->isVisible()) {
+            useScreen(screen);
+        } else {
+            m_exclusionZoneChangedTimer.start();
+        }
     });
 
-    connect(qApp, &QGuiApplication::screenRemoved, &m_exclusionZoneChangedTimer, static_cast<void (QTimer::*)()>(&QTimer::start));
+    connect(qApp, &QGuiApplication::screenRemoved, this, [this, useScreen](QScreen *removed) {
+        if (m_layoutScreen == removed) {
+            auto *screen = m_window->screen();
+            useScreen(qGuiApp->screens().contains(screen) ? screen : qGuiApp->primaryScreen());
+        } else {
+            m_exclusionZoneChangedTimer.start();
+        }
+    });
 
     onScopeChanged();
     connect(m_dlayerShellWindow, &DLayerShellWindow::scopeChanged, this, &LayerShellEmulation::onScopeChanged);
@@ -144,21 +221,27 @@ LayerShellEmulation::LayerShellEmulation(QWindow* window, QObject *parent)
   */
 void LayerShellEmulation::onLayerChanged()
 {
-    auto xcbWindow = dynamic_cast<QNativeInterface::Private::QXcbWindow*>(m_window->handle());
-    switch (m_dlayerShellWindow->layer()) {
+    const auto layer = m_dlayerShellWindow->layer();
+    auto flags = m_window->flags();
+    flags.setFlag(Qt::WindowStaysOnBottomHint, layer == DLayerShellWindow::LayerButtom);
+    if (flags != m_window->flags()) {
+        m_window->setFlags(flags);
+    }
+    auto *xcbWindow = dynamic_cast<QNativeInterface::Private::QXcbWindow *>(m_window->handle());
+    if (!xcbWindow) {
+        return;
+    }
+    switch (layer) {
         case DLayerShellWindow::LayerBackground: {
-            m_window->setFlags(m_window->flags() & ~Qt::WindowStaysOnBottomHint);
             xcbWindow->setWindowType(QNativeInterface::Private::QXcbWindow::Desktop);
             break;
         }
         case DLayerShellWindow::LayerButtom: {
             //use Normal type will influenced by exclusionZone
             xcbWindow->setWindowType(QNativeInterface::Private::QXcbWindow::Normal);
-            m_window->setFlags(Qt::WindowStaysOnBottomHint);
             break;
         }
         case DLayerShellWindow::LayerTop: {
-            m_window->setFlags(m_window->flags() & ~Qt::WindowStaysOnBottomHint);
             xcbWindow->setWindowType(QNativeInterface::Private::QXcbWindow::Dock);
             break;
         }
@@ -166,15 +249,177 @@ void LayerShellEmulation::onLayerChanged()
             // on deepin Notification will be influenced by exclusionZone,
             // while plasma works all right, maybe deepin kwin bug?
             // FIXME: fix above
-            m_window->setFlags(m_window->flags() & ~Qt::WindowStaysOnBottomHint);
             xcbWindow->setWindowType(QNativeInterface::Private::QXcbWindow::Notification);
             break;
         }
     }
+    updateLayout();
 }
 
-void LayerShellEmulation::onPositionChanged()
+bool LayerShellEmulation::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event->type() == QEvent::PlatformSurface) {
+        const auto *surfaceEvent = static_cast<QPlatformSurfaceEvent *>(event);
+        if (surfaceEvent->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+            watchWindowManager();
+            onLayerChanged();
+            onScopeChanged();
+            onInputRegionChanged();
+            m_exclusionZoneChangedTimer.start();
+        } else {
+            m_root = XCB_WINDOW_NONE;
+            m_windowManagerSupportsLayout = false;
+            m_layoutWindow = XCB_WINDOW_NONE;
+        }
+    }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+    if (event->type() == QEvent::DevicePixelRatioChange && m_layoutWindow) {
+        updateLayout();
+    }
+#endif
+    return QObject::eventFilter(watched, event);
+}
+
+bool LayerShellEmulation::nativeEventFilter(const QByteArray &eventType, void *message, qintptr *)
+{
+    if (eventType != "xcb_generic_event_t") {
+        return false;
+    }
+
+    const auto response = static_cast<const xcb_generic_event_t *>(message)->response_type & 0x7f;
+    if (response == XCB_PROPERTY_NOTIFY) {
+        const auto *event = static_cast<const xcb_property_notify_event_t *>(message);
+        if (m_root && event->window == m_root && event->atom == layerShellAtoms()[Supported]) {
+            const bool wasSupported = m_windowManagerSupportsLayout;
+            watchWindowManager();
+            if (m_windowManagerSupportsLayout != wasSupported) {
+                updateLayout();
+            }
+        }
+    } else if (response == XCB_MAP_NOTIFY && !m_layoutWindow && m_window->handle()
+        && m_dlayerShellWindow->layer() == DLayerShellWindow::LayerBackground) {
+        const xcb_window_t mapped = static_cast<const xcb_map_notify_event_t *>(message)->window;
+        if (mapped == m_window->handle()->winId()) {
+            QMetaObject::invokeMethod(this, [this, mapped] {
+                if (m_window->handle() && m_window->handle()->winId() == mapped
+                    && m_dlayerShellWindow->layer() == DLayerShellWindow::LayerBackground) {
+                    applyLocalGeometry(true);
+                }
+            }, Qt::QueuedConnection);
+        }
+    }
+    return false;
+}
+
+void LayerShellEmulation::watchWindowManager()
+{
+    auto *connection = x11Connection();
+    if (!m_root) {
+        const std::unique_ptr<xcb_get_geometry_reply_t, decltype(&std::free)> geometry(
+            xcb_get_geometry_reply(connection, xcb_get_geometry(connection, m_window->winId()), nullptr), &std::free);
+        if (!geometry) {
+            return;
+        }
+        m_root = geometry->root;
+        const std::unique_ptr<xcb_get_window_attributes_reply_t, decltype(&std::free)> attributes(
+            xcb_get_window_attributes_reply(connection, xcb_get_window_attributes(connection, m_root), nullptr), &std::free);
+        if (attributes && !(attributes->your_event_mask & XCB_EVENT_MASK_PROPERTY_CHANGE)) {
+            const uint32_t events = attributes->your_event_mask | XCB_EVENT_MASK_PROPERTY_CHANGE;
+            xcb_change_window_attributes(connection, m_root, XCB_CW_EVENT_MASK, &events);
+        }
+    }
+    const auto &atoms = layerShellAtoms();
+    const std::unique_ptr<xcb_get_property_reply_t, decltype(&std::free)> supported(
+        xcb_get_property_reply(connection,
+                               xcb_get_property(connection, false, m_root, atoms[Supported], XCB_ATOM_ATOM, 0, 4096),
+                               nullptr),
+        &std::free);
+    m_windowManagerSupportsLayout = false;
+    if (supported && supported->type == XCB_ATOM_ATOM && supported->format == 32 && supported->value_len) {
+        const auto *values = static_cast<const xcb_atom_t *>(xcb_get_property_value(supported.get()));
+        m_windowManagerSupportsLayout = std::find(values, values + supported->value_len, atoms[Capability])
+            != values + supported->value_len;
+    }
+}
+
+void LayerShellEmulation::updateLayout()
+{
+    if (!m_window->handle()) {
+        return;
+    }
+    auto *screen = m_layoutScreen ? m_layoutScreen.data() : m_window->screen();
+    const QByteArray output = screen ? screen->name().toUtf8() : QByteArray();
+    const bool useWindowManager = m_windowManagerSupportsLayout && !output.isEmpty()
+        && m_dlayerShellWindow->layer() == DLayerShellWindow::LayerBackground
+        && !m_window->flags().testFlag(Qt::BypassWindowManagerHint);
+    if (!useWindowManager) {
+        if (m_layoutWindow) {
+            const auto &atoms = layerShellAtoms();
+            for (auto property : {Anchors, Margins, Output}) {
+                xcb_delete_property(x11Connection(), m_layoutWindow, atoms[property]);
+            }
+            xcb_flush(x11Connection());
+            m_layoutWindow = XCB_WINDOW_NONE;
+        }
+        m_layoutScreen.clear();
+        applyLocalGeometry();
+        return;
+    }
+
+    using Shell = DLayerShellWindow;
+    const auto &atoms = layerShellAtoms();
+    const auto anchors = m_dlayerShellWindow->anchors();
+    const auto scale = screen->devicePixelRatio();
+    std::array<xcb_atom_t, 4> edges;
+    std::array<int32_t, 4> margins;
+    uint32_t count = 0;
+    const auto append = [&](Shell::Anchor edge, LayerShellAtom atom, int margin) {
+        if (anchors.testFlag(edge)) {
+            edges[count] = atoms[atom];
+            margins[count] = std::clamp(qRound64(margin * scale), qint64(std::numeric_limits<int32_t>::min()),
+                                        qint64(std::numeric_limits<int32_t>::max()));
+            ++count;
+        }
+    };
+    append(Shell::AnchorTop, Top, m_dlayerShellWindow->topMargin());
+    append(Shell::AnchorRight, Right, m_dlayerShellWindow->rightMargin());
+    append(Shell::AnchorBottom, Bottom, m_dlayerShellWindow->bottomMargin());
+    append(Shell::AnchorLeft, Left, m_dlayerShellWindow->leftMargin());
+
+    m_layoutScreen = screen;
+    m_layoutWindow = m_window->winId();
+    auto *connection = x11Connection();
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, m_layoutWindow, atoms[Output], atoms[Utf8], 8,
+                        output.size(), output.constData());
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, m_layoutWindow, atoms[Margins], XCB_ATOM_INTEGER, 32,
+                        count, margins.data());
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, m_layoutWindow, atoms[Anchors], XCB_ATOM_ATOM, 32,
+                        count, edges.data());
+    xcb_flush(connection);
+    updatePreferredSize();
+}
+
+void LayerShellEmulation::updatePreferredSize()
+{
+    using Shell = DLayerShellWindow;
+    const auto anchors = m_dlayerShellWindow->anchors();
+    QSize size = m_window->size();
+    if (m_dlayerShellWindow->preferredWidth() > 0 && !anchors.testFlags({Shell::AnchorLeft, Shell::AnchorRight})) {
+        size.setWidth(m_dlayerShellWindow->preferredWidth());
+    }
+    if (m_dlayerShellWindow->preferredHeight() > 0 && !anchors.testFlags({Shell::AnchorTop, Shell::AnchorBottom})) {
+        size.setHeight(m_dlayerShellWindow->preferredHeight());
+    }
+    if (size != m_window->size()) {
+        m_window->resize(size);
+    }
+}
+
+void LayerShellEmulation::applyLocalGeometry(bool mapped)
+{
+    if (m_layoutWindow || !m_window->handle()) {
+        return;
+    }
     auto anchors = m_dlayerShellWindow->anchors();
     auto screen = m_window->screen();
     if (!screen) {
@@ -241,6 +486,10 @@ void LayerShellEmulation::onPositionChanged()
 
     if (m_window->geometry() != rect) {
         m_window->setGeometry(rect);
+    } else if (mapped) {
+        // QWidget can replace the pre-map native geometry while QWindow still holds
+        // the desired size. Send it again after the WM has mapped the desktop.
+        m_window->handle()->setGeometry(QHighDpi::toNativeWindowGeometry(rect, m_window));
     }
 }
 
@@ -250,7 +499,8 @@ void LayerShellEmulation::onPositionChanged()
 void LayerShellEmulation::onExclusionZoneChanged()
 {
     // dde-shell issues:379
-    if (m_dlayerShellWindow->exclusionZone() < 0)
+    QScreen *currentScreen = m_window->screen();
+    if (m_dlayerShellWindow->exclusionZone() < 0 || !m_window->handle() || !currentScreen)
         return;
     auto scaleFactor = qGuiApp->devicePixelRatio();
     auto *x11Application = qGuiApp->nativeInterface<QNativeInterface::QX11Application>();
@@ -260,7 +510,6 @@ void LayerShellEmulation::onExclusionZoneChanged()
     xcb_ewmh_wm_strut_partial_t strut_partial;
     memset(&strut_partial, 0, sizeof(xcb_ewmh_wm_strut_partial_t));
     auto anchors = m_dlayerShellWindow->anchors();
-    QScreen *currentScreen = m_window->screen();
     if ((anchors == DLayerShellWindow::AnchorLeft) || (anchors ^ DLayerShellWindow::AnchorLeft) == (DLayerShellWindow::AnchorTop | DLayerShellWindow::AnchorBottom)) {        
         // 计算独占区域：屏幕X坐标 + 任务栏物理宽度
         // 注意：QScreen::geometry().x() 已经是设备无关像素，不需要缩放
